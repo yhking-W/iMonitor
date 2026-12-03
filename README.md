@@ -1,0 +1,57 @@
+# iMonitor
+
+一款轻量级原生 macOS 实时网络流量、CPU 与内存（RAM）监测悬浮窗工具（纯 Swift + AppKit，零第三方依赖）。
+
+## 功能特点
+
+- **实时网速监测**：每秒采样本机活跃物理网卡（Wi-Fi / 以太网 / USB 网卡等）的实时上传（`↑`）与下载（`↓`）速率，自动排除回环与虚拟隧道重复计数；采用纯等宽定宽格式（固定 1 位小数，自动切换 `K/s`、`M/s`、`G/s`），数字与单位零晃动。
+- **实时 CPU 与 RAM 监测**：通过底层 Darwin Mach 内核 API 零开销采集本机 CPU 占用率与活动监视器口径的 RAM 占用率（活跃 + 联动 + 压缩内存，不含可回收文件缓存），与网速统一纯等宽零抖动排版。
+- **三种排列方式**：支持 **双列竖排**（左列 CPU/RAM，右列上传/下载）、**单列竖排**、**单行横排** 一键切换，并支持单独勾选开关网速 / CPU / RAM 显示项。
+- **单击查看 Top 5 进程**：**左键单击悬浮窗**（即使处于固定位置状态）即可弹出磨砂毛玻璃小浮窗，上下分栏实时展示 **CPU 占用前五名** 与 **内存占用前五名**，点击外部或按 `Esc` 自动收起；关闭时停止采样，日常后台几乎零占用。
+- **纯透明置顶 & 开机自启**：静止时完全透明背景，支持显示在所有桌面空间和全屏应用上方，支持自由拖拽、固定位置、记住上次设置与开机自启动。
+
+## 直接下载安装（Apple Silicon / M 芯片）
+
+- **系统要求**：macOS 13.0 及以上（Apple Silicon M 系列芯片）
+- **成品包下载**：[iMonitor-v1.0.0-arm64.zip](dist/iMonitor-v1.0.0-arm64.zip)（点击页面中的 `Raw` / `Download` 下载）
+
+### 安装步骤
+
+1. 下载并解压 `iMonitor-v1.0.0-arm64.zip`，将 `iMonitor.app` 拖入「应用程序（`/Applications`）」文件夹。
+2. 由于应用为本地自签名，首次从网络下载后打开可能触发 macOS 隔离拦截提示；在终端执行一次以下命令清除下载标记即可正常双击运行：
+   ```bash
+   xattr -cr /Applications/iMonitor.app
+   ```
+3. 启动后，右键悬浮窗或点击顶部菜单栏 `↕` 图标即可切换排列方式、固定位置、开关监控项或勾选「开机自启动」。
+
+## 从源码编译
+
+需要安装 macOS Xcode Command Line Tools（`xcode-select --install`）：
+
+```bash
+chmod +x build.sh
+./build.sh
+open iMonitor.app
+```
+
+## 目录结构
+
+```text
+iMonitor/
+├── Sources/
+│   ├── iMonitorApp.swift          # 应用入口
+│   ├── AppDelegate.swift          # 悬浮窗生命周期、Top 5 弹窗与菜单栏控制
+│   ├── FloatingWindow.swift       # 透明置顶悬浮面板与设置持久化
+│   ├── TrafficOverlayView.swift   # 透明悬浮窗 AppKit 视图（三种排列方式）
+│   ├── TopProcessesPanel.swift    # CPU / RAM 前五名磨砂浮窗面板
+│   ├── NetworkMonitor.swift       # 底层 getifaddrs 网卡流量采样与定宽格式化
+│   ├── SystemMonitor.swift        # Mach 内核 CPU/RAM 采样与异步 Top 5 进程采集
+│   └── LaunchAtLogin.swift        # 开机自启动管理（SMAppService + LaunchAgent 回退）
+├── Resources/
+│   └── Info.plist                 # 应用配置（LSUIElement 无 Dock 图标）
+├── scripts/
+│   └── generate_icon.swift        # 自动生成 .icns 应用图标
+├── dist/
+│   └── iMonitor-v1.0.0-arm64.zip  # Apple Silicon 预编译成品包
+└── build.sh                       # 一键编译与打包 .app 脚本
+```
