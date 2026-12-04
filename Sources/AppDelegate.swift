@@ -22,9 +22,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var layoutMode: LayoutMode = WindowPositionStore.loadLayoutMode()
     private var isPositionLocked: Bool = WindowPositionStore.loadPositionLocked()
     private var metricVisibility: MetricVisibility = WindowPositionStore.loadMetricVisibility()
+    private var trafficRankMode: TrafficRankMode = WindowPositionStore.loadTrafficRankMode()
 
     // On-demand Top 5 refresh timer & outside-click monitors (only active while Top 5 panel is open)
     private var topRefreshTimer: Timer?
+    private var quickRateTimer: Timer?
+    private var lastNetBaseline: ProcessNetworkBaseline?
+    private var isFetchingTopProcesses = false
+    private var topPanelSessionID: UInt64 = 0
     private var globalClickMonitor: Any?
     private var localEventMonitor: Any?
 
@@ -39,6 +44,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         networkMonitor.onUpdate = { [weak self] speed in
             self?.overlayView.update(speed: speed)
+            self?.topPanel.updateNetworkSpeed(speed)
         }
         systemMonitor.onUpdate = { [weak self] stats in
             self?.overlayView.update(stats: stats)
@@ -91,6 +97,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func setupTopProcessesPanel() {
         topPanel = TopProcessesPanel()
+        topPanel.setTrafficMode(trafficRankMode, notify: false)
+        topPanel.onTrafficModeChanged = { [weak self] mode in
+            guard let self else { return }
+            self.trafficRankMode = mode
+            WindowPositionStore.saveTrafficRankMode(mode)
+        }
     }
 
     private func setupStatusBarMenu() {
@@ -110,7 +122,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let menu = NSMenu()
 
         let topItem = NSMenuItem(
-            title: topPanel.isVisible ? "收起 CPU / 内存前五名" : "查看 CPU / 内存前五名",
+            title: topPanel.isVisible ? "收起 CPU / 内存 / 流量前五名" : "查看 CPU / 内存 / 流量前五名",
             action: #selector(toggleTopProcessesAction),
             keyEquivalent: ""
         )
@@ -231,11 +243,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func showTopProcessesPanel() {
+        topPanelSessionID &+= 1
+        lastNetBaseline = nil
+        isFetchingTopProcesses = false
+        quickRateTimer?.invalidate()
+        quickRateTimer = nil
+
         topPanel.updateStats(systemMonitor.stats)
+        topPanel.updateNetworkSpeed(networkMonitor.speed)
         topPanel.showLoadingState()
         topPanel.position(relativeTo: panel.frame)
         topPanel.orderFrontRegardless()
-        topProcessesMenuItem?.title = "收起 CPU / 内存前五名"
+        topProcessesMenuItem?.title = "收起 CPU / 内存 / 流量前五名"
 
         refreshTopProcessesOnce()
 
@@ -253,20 +272,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func hideTopProcessesPanel() {
+        topPanelSessionID &+= 1
         topRefreshTimer?.invalidate()
         topRefreshTimer = nil
+        quickRateTimer?.invalidate()
+        quickRateTimer = nil
+        lastNetBaseline = nil
+        isFetchingTopProcesses = false
         removeDismissMonitors()
         if topPanel?.isVisible == true {
             topPanel.orderOut(nil)
         }
-        topProcessesMenuItem?.title = "查看 CPU / 内存前五名"
+        topProcessesMenuItem?.title = "查看 CPU / 内存 / 流量前五名"
     }
 
     private func refreshTopProcessesOnce() {
-        SystemMonitor.fetchTopProcesses(limit: 5) { [weak self] snapshot in
+        guard !isFetchingTopProcesses else { return }
+        isFetchingTopProcesses = true
+        let sessionID = topPanelSessionID
+        let baseline = lastNetBaseline
+
+        SystemMonitor.fetchTopProcesses(limit: 5, previousNetBaseline: baseline) { [weak self] snapshot in
             Task { @MainActor in
-                guard let self, self.topPanel.isVisible else { return }
+                guard let self else { return }
+                self.isFetchingTopProcesses = false
+                guard self.topPanel.isVisible, self.topPanelSessionID == sessionID else { return }
+
+                let wasMissingBaseline = (self.lastNetBaseline == nil)
+                if let newBaseline = snapshot.netBaseline {
+                    self.lastNetBaseline = newBaseline
+                }
                 self.topPanel.updateTopProcesses(snapshot)
+
+                // After capturing the initial nettop baseline, trigger a quick follow-up sample
+                // so realtime per-process speeds populate in under a second.
+                if wasMissingBaseline && !snapshot.hasNetRateSample && snapshot.netBaseline != nil {
+                    self.quickRateTimer?.invalidate()
+                    let quickTimer = Timer(timeInterval: 0.8, repeats: false) { [weak self] _ in
+                        Task { @MainActor in
+                            self?.refreshTopProcessesOnce()
+                        }
+                    }
+                    quickTimer.tolerance = 0.05
+                    RunLoop.main.add(quickTimer, forMode: .common)
+                    self.quickRateTimer = quickTimer
+                }
             }
         }
     }

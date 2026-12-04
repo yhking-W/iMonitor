@@ -54,6 +54,7 @@ enum WindowPositionStore {
     private static let showNetworkKey = "ShowMetricNetwork"
     private static let showCPUKey = "ShowMetricCPU"
     private static let showRAMKey = "ShowMetricRAM"
+    private static let trafficRankModeKey = "TopProcessesTrafficRankMode"
 
     static func saveOrigin(_ origin: NSPoint) {
         let defaults = UserDefaults.standard
@@ -116,6 +117,18 @@ enum WindowPositionStore {
             result.showNetwork = true
         }
         return result
+    }
+
+    static func saveTrafficRankMode(_ mode: TrafficRankMode) {
+        UserDefaults.standard.set(mode.rawValue, forKey: trafficRankModeKey)
+    }
+
+    static func loadTrafficRankMode() -> TrafficRankMode {
+        guard let raw = UserDefaults.standard.string(forKey: trafficRankModeKey),
+              let mode = TrafficRankMode(rawValue: raw) else {
+            return .realtime
+        }
+        return mode
     }
 
     /// Computes default top-right position below the macOS menu bar.
