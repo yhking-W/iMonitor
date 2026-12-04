@@ -13,11 +13,13 @@
 ## 直接下载安装（Apple Silicon / M 芯片）
 
 - **系统要求**：macOS 13.0 及以上（Apple Silicon M 系列芯片）
-- **成品包下载**：[iMonitor-v1.0.0-arm64.zip](dist/iMonitor-v1.0.0-arm64.zip)（点击页面中的 `Raw` / `Download` 下载）
+- **安装包下载**：
+  - DMG 安装包：[iMonitor-v1.0.0-arm64.dmg](dist/iMonitor-v1.0.0-arm64.dmg)（推荐，双击打开后拖入 `Applications`）
+  - ZIP 压缩包：[iMonitor-v1.0.0-arm64.zip](dist/iMonitor-v1.0.0-arm64.zip)（解压后移入 `Applications`）
 
 ### 安装步骤
 
-1. 下载并解压 `iMonitor-v1.0.0-arm64.zip`，将 `iMonitor.app` 拖入「应用程序（`/Applications`）」文件夹。
+1. 打开 `iMonitor-v1.0.0-arm64.dmg`（或解压 `.zip`），将 `iMonitor.app` 拖入「应用程序（`/Applications`）」文件夹。
 2. 由于应用为本地自签名，首次从网络下载后打开可能触发 macOS 隔离拦截提示；在终端执行一次以下命令清除下载标记即可正常双击运行：
    ```bash
    xattr -cr /Applications/iMonitor.app
@@ -50,8 +52,10 @@ iMonitor/
 ├── Resources/
 │   └── Info.plist                 # 应用配置（LSUIElement 无 Dock 图标）
 ├── scripts/
-│   └── generate_icon.swift        # 自动生成 .icns 应用图标
+│   ├── generate_icon.swift        # 自动生成 .icns 应用图标
+│   └── package_release.sh         # 一键生成 ZIP 与 DMG 发行包
 ├── dist/
-│   └── iMonitor-v1.0.0-arm64.zip  # Apple Silicon 预编译成品包
+│   ├── iMonitor-v1.0.0-arm64.dmg  # Apple Silicon DMG 安装包
+│   └── iMonitor-v1.0.0-arm64.zip  # Apple Silicon ZIP 压缩包
 └── build.sh                       # 一键编译与打包 .app 脚本
 ```
