@@ -4,10 +4,12 @@ import AppKit
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let networkMonitor = NetworkMonitor(sampleInterval: 1.0)
     private let systemMonitor = SystemMonitor(sampleInterval: 1.0)
+    private let updateManager = UpdateManager()
 
     private var panel: FloatingTrafficPanel!
     private var overlayView: TrafficOverlayView!
     private var topPanel: TopProcessesPanel!
+    private var updatePanel: UpdatePanel!
 
     private var statusItem: NSStatusItem!
     private var topProcessesMenuItem: NSMenuItem?
@@ -18,6 +20,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var showNetworkMenuItem: NSMenuItem?
     private var showCPUMenuItem: NSMenuItem?
     private var showRAMMenuItem: NSMenuItem?
+    private var checkUpdateMenuItem: NSMenuItem?
+    private var viewUpdateDetailsMenuItem: NSMenuItem?
+    private var autoUpdateEnabledMenuItem: NSMenuItem?
+    private var updateFrequencyMenuItems: [UpdateFrequency: NSMenuItem] = [:]
 
     private var layoutMode: LayoutMode = WindowPositionStore.loadLayoutMode()
     private var isPositionLocked: Bool = WindowPositionStore.loadPositionLocked()
@@ -40,24 +46,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         setupFloatingPanel()
         setupTopProcessesPanel()
+        setupUpdatePanel()
         setupStatusBarMenu()
 
         networkMonitor.onUpdate = { [weak self] speed in
-            self?.overlayView.update(speed: speed)
-            self?.topPanel.updateNetworkSpeed(speed)
+            guard let self else { return }
+            self.overlayView.update(speed: speed)
+            if self.topPanel.isVisible {
+                self.topPanel.updateNetworkSpeed(speed)
+            }
         }
         systemMonitor.onUpdate = { [weak self] stats in
-            self?.overlayView.update(stats: stats)
-            self?.topPanel.updateStats(stats)
+            guard let self else { return }
+            self.overlayView.update(stats: stats)
+            if self.topPanel.isVisible {
+                self.topPanel.updateStats(stats)
+            }
+        }
+
+        updateManager.onStateChange = { [weak self] state in
+            guard let self else { return }
+            self.updatePanel.applyState(state)
+            self.refreshUpdateMenuUI(for: state)
+        }
+        updateManager.onReadyToInstallFromBackground = { [weak self] _ in
+            guard let self else { return }
+            self.updatePanel.applyState(self.updateManager.state)
+            self.updatePanel.present()
         }
 
         networkMonitor.start()
         systemMonitor.start()
+        updateManager.start()
         panel.orderFrontRegardless()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         hideTopProcessesPanel()
+        updateManager.stop()
         networkMonitor.stop()
         systemMonitor.stop()
     }
@@ -102,6 +128,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard let self else { return }
             self.trafficRankMode = mode
             WindowPositionStore.saveTrafficRankMode(mode)
+        }
+    }
+
+    private func setupUpdatePanel() {
+        updatePanel = UpdatePanel(currentVersion: updateManager.currentVersionString)
+        updatePanel.onInstallNow = { [weak self] in
+            self?.updateManager.installReadyUpdateAndRelaunch()
+        }
+        updatePanel.onCheckAgain = { [weak self] in
+            self?.updateManager.checkForUpdates(manual: true)
+        }
+        updatePanel.onSkipVersion = { [weak self] version in
+            self?.updateManager.skipVersion(version)
+        }
+        updatePanel.onOpenURL = { url in
+            NSWorkspace.shared.open(url)
         }
     }
 
@@ -218,6 +260,68 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         )
         resetItem.target = self
         menu.addItem(resetItem)
+
+        menu.addItem(.separator())
+
+        // Software Update Section
+        let (updateTitle, updateAction) = primaryUpdateMenuTitleAndAction(for: updateManager.state)
+        let updateItem = NSMenuItem(title: updateTitle, action: updateAction, keyEquivalent: "")
+        updateItem.target = self
+        if includeVisibilityToggle {
+            checkUpdateMenuItem = updateItem
+        }
+        menu.addItem(updateItem)
+
+        let detailsItem = NSMenuItem(
+            title: "查看更新详情…",
+            action: #selector(showUpdatePanelAction),
+            keyEquivalent: ""
+        )
+        detailsItem.target = self
+        if let ready = updateManager.state.readyRelease {
+            detailsItem.title = "查看 v\(ready.displayVersion) 更新详情…"
+            detailsItem.isHidden = false
+        } else {
+            detailsItem.isHidden = true
+        }
+        if includeVisibilityToggle {
+            viewUpdateDetailsMenuItem = detailsItem
+        }
+        menu.addItem(detailsItem)
+
+        let autoUpdateParent = NSMenuItem(title: "自动检测更新", action: nil, keyEquivalent: "")
+        let autoUpdateSubmenu = NSMenu()
+        let updateSettings = updateManager.settings
+
+        let autoToggleItem = NSMenuItem(
+            title: "开启自动检测更新",
+            action: #selector(toggleAutoUpdateAction),
+            keyEquivalent: ""
+        )
+        autoToggleItem.target = self
+        autoToggleItem.state = updateSettings.isAutoCheckEnabled ? .on : .off
+        if includeVisibilityToggle {
+            autoUpdateEnabledMenuItem = autoToggleItem
+        }
+        autoUpdateSubmenu.addItem(autoToggleItem)
+        autoUpdateSubmenu.addItem(.separator())
+
+        for freq in UpdateFrequency.allCases {
+            let item = NSMenuItem(
+                title: freq.displayTitle,
+                action: #selector(selectUpdateFrequencyAction(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.representedObject = freq.rawValue
+            item.state = (updateSettings.isAutoCheckEnabled && updateSettings.frequency == freq) ? .on : .off
+            if includeVisibilityToggle {
+                updateFrequencyMenuItems[freq] = item
+            }
+            autoUpdateSubmenu.addItem(item)
+        }
+        autoUpdateParent.submenu = autoUpdateSubmenu
+        menu.addItem(autoUpdateParent)
 
         menu.addItem(.separator())
 
@@ -487,6 +591,92 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     @objc private func resetPositionAction() {
         resetPosition()
+    }
+
+    @objc private func checkForUpdatesAction() {
+        updatePanel.applyState(updateManager.state)
+        updatePanel.present()
+        updateManager.checkForUpdates(manual: true)
+    }
+
+    @objc private func restartToUpdateAction() {
+        updateManager.installReadyUpdateAndRelaunch()
+    }
+
+    @objc private func showUpdatePanelAction() {
+        updatePanel.applyState(updateManager.state)
+        updatePanel.present()
+    }
+
+    @objc private func toggleAutoUpdateAction() {
+        let next = !updateManager.settings.isAutoCheckEnabled
+        updateManager.setAutoCheckEnabled(next)
+        syncAutoUpdateMenuStates()
+    }
+
+    @objc private func selectUpdateFrequencyAction(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let freq = UpdateFrequency(rawValue: raw) else {
+            return
+        }
+        if !updateManager.settings.isAutoCheckEnabled {
+            updateManager.setAutoCheckEnabled(true)
+        }
+        updateManager.setFrequency(freq)
+        syncAutoUpdateMenuStates()
+    }
+
+    private func primaryUpdateMenuTitleAndAction(for state: UpdateState) -> (String, Selector) {
+        switch state {
+        case let .readyToInstall(release, _):
+            return ("重启以更新到 v\(release.displayVersion)", #selector(restartToUpdateAction))
+        case let .downloading(release, progress, _, _):
+            let pct = Int((progress * 100.0).rounded())
+            return ("正在下载更新 v\(release.displayVersion) (\(pct)%)…", #selector(showUpdatePanelAction))
+        case let .verifying(release):
+            return ("正在校验更新 v\(release.displayVersion)…", #selector(showUpdatePanelAction))
+        case let .installing(release):
+            return ("正在安装更新 v\(release.displayVersion)…", #selector(showUpdatePanelAction))
+        case .checking(isManual: true):
+            return ("正在检查更新…", #selector(showUpdatePanelAction))
+        case .idle, .checking(isManual: false), .upToDate, .failed:
+            return ("立即检查更新…", #selector(checkForUpdatesAction))
+        }
+    }
+
+    private func refreshUpdateMenuUI(for state: UpdateState) {
+        let (title, action) = primaryUpdateMenuTitleAndAction(for: state)
+        checkUpdateMenuItem?.title = title
+        checkUpdateMenuItem?.action = action
+
+        if let ready = state.readyRelease {
+            viewUpdateDetailsMenuItem?.title = "查看 v\(ready.displayVersion) 更新详情…"
+            viewUpdateDetailsMenuItem?.isHidden = false
+            if let button = statusItem?.button {
+                button.image = NSImage(
+                    systemSymbolName: "arrow.down.circle.fill",
+                    accessibilityDescription: "iMonitor 有新版本可更新"
+                )
+                button.toolTip = "iMonitor · 新版本 v\(ready.displayVersion) 已就绪，点击重启更新"
+            }
+        } else {
+            viewUpdateDetailsMenuItem?.isHidden = true
+            if let button = statusItem?.button {
+                button.image = NSImage(
+                    systemSymbolName: "arrow.up.arrow.down",
+                    accessibilityDescription: "iMonitor"
+                )
+                button.toolTip = "iMonitor 实时流量与性能监测"
+            }
+        }
+    }
+
+    private func syncAutoUpdateMenuStates() {
+        let settings = updateManager.settings
+        autoUpdateEnabledMenuItem?.state = settings.isAutoCheckEnabled ? .on : .off
+        for (freq, item) in updateFrequencyMenuItems {
+            item.state = (settings.isAutoCheckEnabled && settings.frequency == freq) ? .on : .off
+        }
     }
 
     @objc private func quitApp() {

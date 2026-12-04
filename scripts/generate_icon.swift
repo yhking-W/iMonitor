@@ -1,6 +1,8 @@
 import AppKit
 import CoreGraphics
 import Foundation
+import ImageIO
+import UniformTypeIdentifiers
 
 guard CommandLine.arguments.count >= 2 else {
     fputs("Usage: swift generate_icon.swift <output_icns_path>\n", stderr)
@@ -9,27 +11,18 @@ guard CommandLine.arguments.count >= 2 else {
 
 let outputPath = URL(fileURLWithPath: CommandLine.arguments[1])
 
-func renderPNG(pixelSize: Int) -> Data? {
+func renderPNG(pixelSize: Int, scale: Int) -> Data? {
     let size = CGFloat(pixelSize)
-    guard let rep = NSBitmapImageRep(
-        bitmapDataPlanes: nil,
-        pixelsWide: pixelSize,
-        pixelsHigh: pixelSize,
-        bitsPerSample: 8,
-        samplesPerPixel: 4,
-        hasAlpha: true,
-        isPlanar: false,
-        colorSpaceName: .calibratedRGB,
-        bytesPerRow: 0,
-        bitsPerPixel: 0
-    ) else { return nil }
-
-    NSGraphicsContext.saveGraphicsState()
-    defer { NSGraphicsContext.restoreGraphicsState() }
-
-    guard let context = NSGraphicsContext(bitmapImageRep: rep) else { return nil }
-    NSGraphicsContext.current = context
-    let cg = context.cgContext
+    guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+          let cg = CGContext(
+            data: nil,
+            width: pixelSize,
+            height: pixelSize,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+          ) else { return nil }
 
     cg.setAllowsAntialiasing(true)
     cg.setShouldAntialias(true)
@@ -43,10 +36,9 @@ func renderPNG(pixelSize: Int) -> Data? {
     cg.addPath(bgPath)
     cg.clip()
 
-    let colorSpace = CGColorSpaceCreateDeviceRGB()
     let colors = [
-        CGColor(red: 0.11, green: 0.14, blue: 0.22, alpha: 1.0),
-        CGColor(red: 0.06, green: 0.08, blue: 0.13, alpha: 1.0)
+        CGColor(colorSpace: colorSpace, components: [0.11, 0.14, 0.22, 1.0])!,
+        CGColor(colorSpace: colorSpace, components: [0.06, 0.08, 0.13, 1.0])!
     ] as CFArray
     if let gradient = CGGradient(colorsSpace: colorSpace, colors: colors, locations: [0.0, 1.0]) {
         cg.drawLinearGradient(
@@ -60,7 +52,7 @@ func renderPNG(pixelSize: Int) -> Data? {
 
     // Subtle border
     cg.addPath(bgPath)
-    cg.setStrokeColor(CGColor(red: 1, green: 1, blue: 1, alpha: 0.16))
+    cg.setStrokeColor(CGColor(colorSpace: colorSpace, components: [1, 1, 1, 0.16])!)
     cg.setLineWidth(max(1.0, size * 0.018))
     cg.strokePath()
 
@@ -75,7 +67,7 @@ func renderPNG(pixelSize: Int) -> Data? {
     let botY = size * 0.32
     let head = size * 0.11
 
-    cg.setStrokeColor(CGColor(red: 1.0, green: 0.65, blue: 0.2, alpha: 1.0))
+    cg.setStrokeColor(CGColor(colorSpace: colorSpace, components: [1.0, 0.65, 0.2, 1.0])!)
     cg.beginPath()
     cg.move(to: CGPoint(x: upX, y: botY))
     cg.addLine(to: CGPoint(x: upX, y: topY))
@@ -86,7 +78,7 @@ func renderPNG(pixelSize: Int) -> Data? {
 
     // Draw Down Arrow (Right - Emerald Green)
     let downX = size * 0.64
-    cg.setStrokeColor(CGColor(red: 0.25, green: 0.88, blue: 0.45, alpha: 1.0))
+    cg.setStrokeColor(CGColor(colorSpace: colorSpace, components: [0.25, 0.88, 0.45, 1.0])!)
     cg.beginPath()
     cg.move(to: CGPoint(x: downX, y: topY))
     cg.addLine(to: CGPoint(x: downX, y: botY))
@@ -95,7 +87,19 @@ func renderPNG(pixelSize: Int) -> Data? {
     cg.addLine(to: CGPoint(x: downX + head, y: botY + head))
     cg.strokePath()
 
-    return rep.representation(using: .png, properties: [:])
+    guard let image = cg.makeImage() else { return nil }
+    let data = NSMutableData()
+    guard let dest = CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil) else {
+        return nil
+    }
+    let dpi = 72 * scale
+    let props: [CFString: Any] = [
+        kCGImagePropertyDPIWidth: dpi,
+        kCGImagePropertyDPIHeight: dpi
+    ]
+    CGImageDestinationAddImage(dest, image, props as CFDictionary)
+    guard CGImageDestinationFinalize(dest) else { return nil }
+    return data as Data
 }
 
 func appendUInt32BE(_ value: UInt32, to data: inout Data) {
@@ -103,36 +107,27 @@ func appendUInt32BE(_ value: UInt32, to data: inout Data) {
     withUnsafeBytes(of: &be) { data.append(contentsOf: $0) }
 }
 
-// Standard PNG-backed Apple ICNS chunk types
-let chunks: [(String, Int)] = [
-    ("icp4", 16),   // 16x16
-    ("icp5", 32),   // 32x32
-    ("icp6", 64),   // 64x64
-    ("ic07", 128),  // 128x128
-    ("ic08", 256),  // 256x256
-    ("ic09", 512),  // 512x512
-    ("ic10", 1024), // 512x512@2x
-    ("ic11", 32),   // 16x16@2x
-    ("ic12", 64),   // 32x32@2x
-    ("ic13", 256),  // 128x128@2x
-    ("ic14", 512),  // 256x256@2x
+// Standard PNG-backed Apple ICNS chunk types with exact Apple-spec pixel sizes & scales.
+let chunks: [(tag: String, pixels: Int, scale: Int)] = [
+    ("icp4", 16, 1),   // 16x16
+    ("icp5", 32, 1),   // 32x32
+    ("ic07", 128, 1),  // 128x128
+    ("ic08", 256, 1),  // 256x256
+    ("ic09", 512, 1),  // 512x512
+    ("ic10", 1024, 2), // 512x512@2x
+    ("ic11", 32, 2),   // 16x16@2x
+    ("ic12", 64, 2),   // 32x32@2x
+    ("ic13", 256, 2),  // 128x128@2x
+    ("ic14", 512, 2),  // 256x256@2x
 ]
 
-var pngCache: [Int: Data] = [:]
 var body = Data()
-
-for (tag, px) in chunks {
-    let png: Data
-    if let cached = pngCache[px] {
-        png = cached
-    } else if let rendered = renderPNG(pixelSize: px) {
-        pngCache[px] = rendered
-        png = rendered
-    } else {
-        continue
+for chunk in chunks {
+    guard let png = renderPNG(pixelSize: chunk.pixels, scale: chunk.scale) else {
+        fputs("Failed to render \(chunk.tag) (\(chunk.pixels)px)\n", stderr)
+        exit(1)
     }
-
-    body.append(contentsOf: tag.utf8)
+    body.append(contentsOf: chunk.tag.utf8)
     appendUInt32BE(UInt32(8 + png.count), to: &body)
     body.append(png)
 }

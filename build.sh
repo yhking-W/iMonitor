@@ -26,24 +26,30 @@ swiftc \
     -framework AppKit \
     -framework QuartzCore \
     -framework ServiceManagement \
+    -framework CryptoKit \
     -framework Foundation \
     "${SCRIPT_DIR}/Sources/NetworkMonitor.swift" \
     "${SCRIPT_DIR}/Sources/SystemMonitor.swift" \
     "${SCRIPT_DIR}/Sources/LaunchAtLogin.swift" \
     "${SCRIPT_DIR}/Sources/TrafficOverlayView.swift" \
     "${SCRIPT_DIR}/Sources/TopProcessesPanel.swift" \
+    "${SCRIPT_DIR}/Sources/UpdateManager.swift" \
+    "${SCRIPT_DIR}/Sources/UpdatePanel.swift" \
     "${SCRIPT_DIR}/Sources/FloatingWindow.swift" \
     "${SCRIPT_DIR}/Sources/AppDelegate.swift" \
     "${SCRIPT_DIR}/Sources/iMonitorApp.swift" \
     -o "${MACOS_DIR}/${APP_NAME}"
 
-echo "Copying Info.plist..."
-cp "${SCRIPT_DIR}/Resources/Info.plist" "${CONTENTS_DIR}/Info.plist"
-
 echo "Generating AppIcon.icns..."
 swift -module-cache-path "${MODULE_CACHE}" "${SCRIPT_DIR}/scripts/generate_icon.swift" "${RESOURCES_DIR}/AppIcon.icns"
 
+echo "Copying Info.plist..."
+cp "${SCRIPT_DIR}/Resources/Info.plist" "${CONTENTS_DIR}/Info.plist"
+
 echo "Signing app bundle (ad-hoc)..."
 codesign --force --deep --sign - "${APP_BUNDLE}"
+
+touch "${APP_BUNDLE}"
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "${APP_BUNDLE}" >/dev/null 2>&1 || true
 
 echo "Build complete: ${APP_BUNDLE}"
