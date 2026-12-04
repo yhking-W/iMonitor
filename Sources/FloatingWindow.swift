@@ -55,6 +55,7 @@ enum WindowPositionStore {
     private static let showCPUKey = "ShowMetricCPU"
     private static let showRAMKey = "ShowMetricRAM"
     private static let trafficRankModeKey = "TopProcessesTrafficRankMode"
+    private static let processRankLimitKey = "TopProcessesRankLimit"
 
     static func saveOrigin(_ origin: NSPoint) {
         let defaults = UserDefaults.standard
@@ -129,6 +130,15 @@ enum WindowPositionStore {
             return .realtime
         }
         return mode
+    }
+
+    static func saveProcessRankLimit(_ limit: ProcessRankLimit) {
+        UserDefaults.standard.set(limit.rawValue, forKey: processRankLimitKey)
+    }
+
+    static func loadProcessRankLimit() -> ProcessRankLimit {
+        let raw = UserDefaults.standard.integer(forKey: processRankLimitKey)
+        return ProcessRankLimit(rawValue: raw) ?? .top5
     }
 
     /// Computes default top-right position below the macOS menu bar.

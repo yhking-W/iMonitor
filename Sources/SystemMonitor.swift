@@ -12,10 +12,30 @@ struct SystemStats: Sendable, Equatable {
     static let zero = SystemStats(cpuPercent: 0, ramPercent: 0, ramUsedBytes: 0, ramTotalBytes: 0)
 }
 
-/// Display mode for the Top 5 network traffic section.
+/// Display mode for the network traffic ranking section.
 enum TrafficRankMode: String, Sendable, Equatable, CaseIterable {
     case realtime
     case cumulative
+}
+
+/// Number of top processes displayed per section in the ranking panel.
+enum ProcessRankLimit: Int, Sendable, Equatable, CaseIterable {
+    case top5 = 5
+    case top10 = 10
+
+    var displayTitle: String {
+        switch self {
+        case .top5: return "前 5 名"
+        case .top10: return "前 10 名"
+        }
+    }
+
+    var shortTitle: String {
+        switch self {
+        case .top5: return "前5"
+        case .top10: return "前10"
+        }
+    }
 }
 
 /// Snapshot of a single process's CPU and memory usage.

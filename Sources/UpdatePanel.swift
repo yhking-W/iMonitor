@@ -8,6 +8,7 @@ final class UpdatePanel: NSPanel {
     var onCheckAgain: (() -> Void)?
     var onSkipVersion: ((String) -> Void)?
     var onOpenURL: ((URL) -> Void)?
+    var onAcknowledgeCompletion: (() -> Void)?
 
     private let iconView = NSImageView()
     private let titleLabel = NSTextField(labelWithString: "iMonitor 软件更新")
@@ -67,6 +68,9 @@ final class UpdatePanel: NSPanel {
     }
 
     override func cancelOperation(_ sender: Any?) {
+        if case .updateCompleted = currentState {
+            onAcknowledgeCompletion?()
+        }
         close()
     }
 
@@ -201,6 +205,24 @@ final class UpdatePanel: NSPanel {
                 secondary: nil,
                 primary: nil,
                 primaryAction: nil,
+                primaryAccent: Self.accentGreen
+            )
+
+        case let .updateCompleted(notice):
+            titleLabel.stringValue = "iMonitor 已更新至 v\(notice.toVersion)"
+            subtitleLabel.stringValue = "v\(notice.fromVersion) → v\(notice.toVersion) · 更新完成"
+            subtitleLabel.textColor = Self.accentGreen
+            statusLabel.stringValue = "新版本已自动安装并启动完成，以下是本次更新内容："
+            statusLabel.textColor = NSColor(white: 0.94, alpha: 0.96)
+            hideProgress()
+            let trimmedNotes = notice.releaseNotes.trimmingCharacters(in: .whitespacesAndNewlines)
+            let displayNotes = trimmedNotes.isEmpty ? "已成功更新至 iMonitor v\(notice.toVersion)。" : trimmedNotes
+            setNotesVisible(true, text: displayNotes)
+            configureButtons(
+                leftAux: nil,
+                secondary: nil,
+                primary: "知道了",
+                primaryAction: #selector(handleAcknowledgeCompletion),
                 primaryAccent: Self.accentGreen
             )
 
@@ -478,6 +500,14 @@ final class UpdatePanel: NSPanel {
     }
 
     @objc private func handleSecondary() {
+        if case .updateCompleted = currentState {
+            onAcknowledgeCompletion?()
+        }
+        close()
+    }
+
+    @objc private func handleAcknowledgeCompletion() {
+        onAcknowledgeCompletion?()
         close()
     }
 

@@ -6,7 +6,7 @@ PROJECT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 APP_NAME="iMonitor"
 APP_BUNDLE="${PROJECT_DIR}/${APP_NAME}.app"
 DIST_DIR="${PROJECT_DIR}/dist"
-VERSION="${1:-1.2.0}"
+VERSION="${1:-1.3.0}"
 ARCH="$(uname -m)"
 
 ZIP_PATH="${DIST_DIR}/${APP_NAME}-v${VERSION}-${ARCH}.zip"

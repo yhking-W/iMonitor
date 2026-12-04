@@ -90,6 +90,13 @@ struct GitHubReleaseInfo: Equatable, Sendable {
     var displayVersion: String { version.description }
 }
 
+/// Information persisted right before self-update relaunch so the new version can display a one-time completion notice.
+struct UpdateCompletionNotice: Equatable, Sendable {
+    let fromVersion: String
+    let toVersion: String
+    let releaseNotes: String
+}
+
 /// Lifecycle state of the in-app auto-updater.
 enum UpdateState: Equatable, Sendable {
     case idle
@@ -99,6 +106,7 @@ enum UpdateState: Equatable, Sendable {
     case verifying(release: GitHubReleaseInfo)
     case readyToInstall(release: GitHubReleaseInfo, stagedAppURL: URL)
     case installing(release: GitHubReleaseInfo)
+    case updateCompleted(UpdateCompletionNotice)
     case failed(message: String, releaseURL: URL?)
 
     var readyRelease: GitHubReleaseInfo? {
@@ -112,6 +120,9 @@ enum UpdateSettingsStore {
     private static let frequencyKey = "UpdateCheckFrequency"
     private static let lastCheckKey = "UpdateLastCheckTimestamp"
     private static let skippedVersionKey = "UpdateSkippedVersion"
+    private static let pendingFromVersionKey = "UpdatePendingFromVersion"
+    private static let pendingToVersionKey = "UpdatePendingToVersion"
+    private static let pendingReleaseNotesKey = "UpdatePendingReleaseNotes"
 
     static func load() -> UpdateSettings {
         let defaults = UserDefaults.standard
@@ -148,6 +159,33 @@ enum UpdateSettingsStore {
             defaults.removeObject(forKey: skippedVersionKey)
         }
     }
+
+    static func savePendingCompletion(_ notice: UpdateCompletionNotice) {
+        let defaults = UserDefaults.standard
+        defaults.set(notice.fromVersion, forKey: pendingFromVersionKey)
+        defaults.set(notice.toVersion, forKey: pendingToVersionKey)
+        defaults.set(notice.releaseNotes, forKey: pendingReleaseNotesKey)
+        defaults.synchronize()
+    }
+
+    static func consumePendingCompletion() -> UpdateCompletionNotice? {
+        let defaults = UserDefaults.standard
+        defer { clearPendingCompletion() }
+        guard let fromVer = defaults.string(forKey: pendingFromVersionKey),
+              let toVer = defaults.string(forKey: pendingToVersionKey),
+              !fromVer.isEmpty, !toVer.isEmpty else {
+            return nil
+        }
+        let notes = defaults.string(forKey: pendingReleaseNotesKey) ?? ""
+        return UpdateCompletionNotice(fromVersion: fromVer, toVersion: toVer, releaseNotes: notes)
+    }
+
+    static func clearPendingCompletion() {
+        let defaults = UserDefaults.standard
+        defaults.removeObject(forKey: pendingFromVersionKey)
+        defaults.removeObject(forKey: pendingToVersionKey)
+        defaults.removeObject(forKey: pendingReleaseNotesKey)
+    }
 }
 
 /// Pure native self-updater backed by GitHub Releases API (`yhking-W/iMonitor`).
@@ -163,6 +201,7 @@ final class UpdateManager {
 
     var onStateChange: ((UpdateState) -> Void)?
     var onReadyToInstallFromBackground: ((GitHubReleaseInfo) -> Void)?
+    var onUpdateCompleted: ((UpdateCompletionNotice) -> Void)?
 
     private(set) var settings: UpdateSettings = UpdateSettingsStore.load()
     private(set) var state: UpdateState = .idle {
@@ -177,6 +216,7 @@ final class UpdateManager {
     let currentVersion: SemanticVersion
 
     private var startupTimer: Timer?
+    private var completionNoticeTimer: Timer?
     private var periodicTimer: Timer?
     private var activeCheckTask: Task<Void, Never>?
     private var activeDownloadCoordinator: DownloadCoordinator?
@@ -192,6 +232,7 @@ final class UpdateManager {
 
     func start() {
         cleanupObsoleteStagedUpdates()
+        checkPendingUpdateCompletion()
 
         // Slight startup delay keeps app launch instantaneous and avoids blocking initial rendering.
         startupTimer?.invalidate()
@@ -219,12 +260,55 @@ final class UpdateManager {
     func stop() {
         startupTimer?.invalidate()
         startupTimer = nil
+        completionNoticeTimer?.invalidate()
+        completionNoticeTimer = nil
         periodicTimer?.invalidate()
         periodicTimer = nil
         activeCheckTask?.cancel()
         activeCheckTask = nil
         activeDownloadCoordinator?.cancel()
         activeDownloadCoordinator = nil
+    }
+
+    func acknowledgeUpdateCompletion() {
+        if case .updateCompleted = state {
+            state = .idle
+        }
+    }
+
+    /// Checks whether a pending completion marker was recorded before self-update relaunch
+    /// and matches the newly launched version.
+    nonisolated static func matchesCompletedUpdate(
+        notice: UpdateCompletionNotice,
+        currentVersion: SemanticVersion,
+        currentVersionString: String
+    ) -> Bool {
+        guard currentVersionString != notice.fromVersion,
+              let target = SemanticVersion(parsing: notice.toVersion) else {
+            return false
+        }
+        return currentVersion >= target
+    }
+
+    private func checkPendingUpdateCompletion() {
+        guard let pending = UpdateSettingsStore.consumePendingCompletion() else { return }
+        guard Self.matchesCompletedUpdate(
+            notice: pending,
+            currentVersion: currentVersion,
+            currentVersionString: currentVersionString
+        ) else { return }
+
+        completionNoticeTimer?.invalidate()
+        let timer = Timer(timeInterval: 0.6, repeats: false) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.state = .updateCompleted(pending)
+                self.onUpdateCompleted?(pending)
+            }
+        }
+        timer.tolerance = 0.1
+        RunLoop.main.add(timer, forMode: .common)
+        completionNoticeTimer = timer
     }
 
     func setAutoCheckEnabled(_ enabled: Bool) {
@@ -288,7 +372,7 @@ final class UpdateManager {
             if !manual {
                 return
             }
-        case .idle, .upToDate, .failed:
+        case .idle, .upToDate, .updateCompleted, .failed:
             break
         }
 
@@ -447,9 +531,16 @@ final class UpdateManager {
         let isWritable = FileManager.default.isWritableFile(atPath: targetAppURL.path)
             && FileManager.default.isWritableFile(atPath: parentDir.path)
 
+        let pendingNotice = UpdateCompletionNotice(
+            fromVersion: currentVersionString,
+            toVersion: release.displayVersion,
+            releaseNotes: release.releaseNotes
+        )
+
         do {
             let scriptURL = try Self.writeUpdaterScript()
             if isWritable {
+                UpdateSettingsStore.savePendingCompletion(pendingNotice)
                 try Self.launchDirectUpdater(
                     scriptURL: scriptURL,
                     oldPID: pid,
@@ -469,8 +560,10 @@ final class UpdateManager {
                     guard let self else { return }
                     switch result {
                     case .success:
+                        UpdateSettingsStore.savePendingCompletion(pendingNotice)
                         NSApp.terminate(nil)
                     case let .failure(error):
+                        UpdateSettingsStore.clearPendingCompletion()
                         if case UpdateError.authorizationCancelled = error {
                             self.state = .readyToInstall(release: release, stagedAppURL: stagedAppURL)
                         } else {
@@ -483,6 +576,7 @@ final class UpdateManager {
                 }
             }
         } catch {
+            UpdateSettingsStore.clearPendingCompletion()
             state = .failed(
                 message: Self.friendlyErrorMessage(error),
                 releaseURL: release.htmlURL

@@ -10,9 +10,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var overlayView: TrafficOverlayView!
     private var topPanel: TopProcessesPanel!
     private var updatePanel: UpdatePanel!
+    private var aboutPanel: AboutPanel!
 
     private var statusItem: NSStatusItem!
     private var topProcessesMenuItem: NSMenuItem?
+    private var rankLimitMenuItems: [ProcessRankLimit: NSMenuItem] = [:]
     private var toggleVisibilityMenuItem: NSMenuItem?
     private var lockPositionMenuItem: NSMenuItem?
     private var launchAtLoginMenuItem: NSMenuItem?
@@ -29,12 +31,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var isPositionLocked: Bool = WindowPositionStore.loadPositionLocked()
     private var metricVisibility: MetricVisibility = WindowPositionStore.loadMetricVisibility()
     private var trafficRankMode: TrafficRankMode = WindowPositionStore.loadTrafficRankMode()
+    private var processRankLimit: ProcessRankLimit = WindowPositionStore.loadProcessRankLimit()
 
-    // On-demand Top 5 refresh timer & outside-click monitors (only active while Top 5 panel is open)
+    // On-demand ranking refresh timer & outside-click monitors (only active while ranking panel is open)
     private var topRefreshTimer: Timer?
     private var quickRateTimer: Timer?
     private var lastNetBaseline: ProcessNetworkBaseline?
     private var isFetchingTopProcesses = false
+    private var pendingRankRefresh = false
     private var topPanelSessionID: UInt64 = 0
     private var globalClickMonitor: Any?
     private var localEventMonitor: Any?
@@ -47,6 +51,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         setupFloatingPanel()
         setupTopProcessesPanel()
         setupUpdatePanel()
+        setupAboutPanel()
         setupStatusBarMenu()
 
         networkMonitor.onUpdate = { [weak self] speed in
@@ -70,6 +75,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self.refreshUpdateMenuUI(for: state)
         }
         updateManager.onReadyToInstallFromBackground = { [weak self] _ in
+            guard let self else { return }
+            self.updatePanel.applyState(self.updateManager.state)
+            self.updatePanel.present()
+        }
+        updateManager.onUpdateCompleted = { [weak self] _ in
             guard let self else { return }
             self.updatePanel.applyState(self.updateManager.state)
             self.updatePanel.present()
@@ -124,10 +134,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func setupTopProcessesPanel() {
         topPanel = TopProcessesPanel()
         topPanel.setTrafficMode(trafficRankMode, notify: false)
+        topPanel.setRankLimit(processRankLimit, notify: false)
         topPanel.onTrafficModeChanged = { [weak self] mode in
             guard let self else { return }
             self.trafficRankMode = mode
             WindowPositionStore.saveTrafficRankMode(mode)
+        }
+        topPanel.onRankLimitChanged = { [weak self] limit in
+            self?.applyProcessRankLimit(limit, updatePanel: false)
         }
     }
 
@@ -144,6 +158,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         updatePanel.onOpenURL = { url in
             NSWorkspace.shared.open(url)
+        }
+        updatePanel.onAcknowledgeCompletion = { [weak self] in
+            self?.updateManager.acknowledgeUpdateCompletion()
+        }
+    }
+
+    private func setupAboutPanel() {
+        aboutPanel = AboutPanel()
+        aboutPanel.onCheckForUpdates = { [weak self] in
+            self?.checkForUpdatesAction()
         }
     }
 
@@ -164,7 +188,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let menu = NSMenu()
 
         let topItem = NSMenuItem(
-            title: topPanel.isVisible ? "收起 CPU / 内存 / 流量前五名" : "查看 CPU / 内存 / 流量前五名",
+            title: topPanel.isVisible ? "收起 CPU / 内存 / 流量排行" : "查看 CPU / 内存 / 流量排行",
             action: #selector(toggleTopProcessesAction),
             keyEquivalent: ""
         )
@@ -173,6 +197,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             topProcessesMenuItem = topItem
         }
         menu.addItem(topItem)
+
+        // Ranking Limit Submenu (前 5 名 / 前 10 名)
+        let rankLimitParent = NSMenuItem(title: "排行数量", action: nil, keyEquivalent: "")
+        let rankLimitSubmenu = NSMenu()
+        for limit in ProcessRankLimit.allCases {
+            let item = NSMenuItem(
+                title: limit.displayTitle,
+                action: #selector(selectRankLimitAction(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.representedObject = limit.rawValue
+            item.state = (limit == processRankLimit) ? .on : .off
+            if includeVisibilityToggle {
+                rankLimitMenuItems[limit] = item
+            }
+            rankLimitSubmenu.addItem(item)
+        }
+        rankLimitParent.submenu = rankLimitSubmenu
+        menu.addItem(rankLimitParent)
 
         menu.addItem(.separator())
 
@@ -325,6 +369,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         menu.addItem(.separator())
 
+        let aboutItem = NSMenuItem(
+            title: "关于 iMonitor",
+            action: #selector(showAboutPanelAction),
+            keyEquivalent: ""
+        )
+        aboutItem.target = self
+        menu.addItem(aboutItem)
+
+        menu.addItem(.separator())
+
         let quitItem = NSMenuItem(
             title: "退出 iMonitor",
             action: #selector(quitApp),
@@ -358,7 +412,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         topPanel.showLoadingState()
         topPanel.position(relativeTo: panel.frame)
         topPanel.orderFrontRegardless()
-        topProcessesMenuItem?.title = "收起 CPU / 内存 / 流量前五名"
+        topProcessesMenuItem?.title = "收起 CPU / 内存 / 流量排行"
 
         refreshTopProcessesOnce()
 
@@ -383,20 +437,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         quickRateTimer = nil
         lastNetBaseline = nil
         isFetchingTopProcesses = false
+        pendingRankRefresh = false
         removeDismissMonitors()
         if topPanel?.isVisible == true {
             topPanel.orderOut(nil)
         }
-        topProcessesMenuItem?.title = "查看 CPU / 内存 / 流量前五名"
+        topProcessesMenuItem?.title = "查看 CPU / 内存 / 流量排行"
     }
 
     private func refreshTopProcessesOnce() {
-        guard !isFetchingTopProcesses else { return }
+        guard !isFetchingTopProcesses else {
+            pendingRankRefresh = true
+            return
+        }
         isFetchingTopProcesses = true
+        pendingRankRefresh = false
         let sessionID = topPanelSessionID
         let baseline = lastNetBaseline
+        let requestedLimit = processRankLimit.rawValue
 
-        SystemMonitor.fetchTopProcesses(limit: 5, previousNetBaseline: baseline) { [weak self] snapshot in
+        SystemMonitor.fetchTopProcesses(limit: requestedLimit, previousNetBaseline: baseline) { [weak self] snapshot in
             Task { @MainActor in
                 guard let self else { return }
                 self.isFetchingTopProcesses = false
@@ -407,6 +467,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     self.lastNetBaseline = newBaseline
                 }
                 self.topPanel.updateTopProcesses(snapshot)
+
+                if self.pendingRankRefresh || self.processRankLimit.rawValue != requestedLimit {
+                    self.pendingRankRefresh = false
+                    self.refreshTopProcessesOnce()
+                    return
+                }
 
                 // After capturing the initial nettop baseline, trigger a quick follow-up sample
                 // so realtime per-process speeds populate in under a second.
@@ -421,6 +487,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     RunLoop.main.add(quickTimer, forMode: .common)
                     self.quickRateTimer = quickTimer
                 }
+            }
+        }
+    }
+
+    private func applyProcessRankLimit(_ limit: ProcessRankLimit, updatePanel: Bool) {
+        let changed = (processRankLimit != limit)
+        processRankLimit = limit
+        WindowPositionStore.saveProcessRankLimit(limit)
+        for (itemLimit, item) in rankLimitMenuItems {
+            item.state = (itemLimit == limit) ? .on : .off
+        }
+        if updatePanel {
+            topPanel.setRankLimit(limit, notify: false)
+        }
+        if topPanel.isVisible {
+            topPanel.position(relativeTo: panel.frame)
+            if changed {
+                refreshTopProcessesOnce()
             }
         }
     }
@@ -548,6 +632,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         toggleTopProcessesPanel()
     }
 
+    @objc private func selectRankLimitAction(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? Int,
+              let limit = ProcessRankLimit(rawValue: raw) else {
+            return
+        }
+        applyProcessRankLimit(limit, updatePanel: true)
+    }
+
+    @objc private func showAboutPanelAction() {
+        aboutPanel.present()
+    }
+
     @objc private func togglePanelVisibility() {
         if panel.isVisible {
             hideTopProcessesPanel()
@@ -639,7 +735,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return ("正在安装更新 v\(release.displayVersion)…", #selector(showUpdatePanelAction))
         case .checking(isManual: true):
             return ("正在检查更新…", #selector(showUpdatePanelAction))
-        case .idle, .checking(isManual: false), .upToDate, .failed:
+        case .idle, .checking(isManual: false), .upToDate, .updateCompleted, .failed:
             return ("立即检查更新…", #selector(checkForUpdatesAction))
         }
     }

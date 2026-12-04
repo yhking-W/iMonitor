@@ -35,6 +35,7 @@ swiftc \
     "${SCRIPT_DIR}/Sources/TopProcessesPanel.swift" \
     "${SCRIPT_DIR}/Sources/UpdateManager.swift" \
     "${SCRIPT_DIR}/Sources/UpdatePanel.swift" \
+    "${SCRIPT_DIR}/Sources/AboutPanel.swift" \
     "${SCRIPT_DIR}/Sources/FloatingWindow.swift" \
     "${SCRIPT_DIR}/Sources/AppDelegate.swift" \
     "${SCRIPT_DIR}/Sources/iMonitorApp.swift" \
