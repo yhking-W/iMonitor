@@ -14,9 +14,9 @@
 ## 直接下载安装（Apple Silicon / M 芯片）
 
 - **系统要求**：macOS 13.0 及以上（Apple Silicon M 系列芯片）
-- **安装包下载**：
-  - DMG 安装包：[iMonitor-v2.0.0-arm64.dmg](dist/iMonitor-v2.0.0-arm64.dmg)（推荐，双击打开后拖入 `Applications`）
-  - ZIP 压缩包：[iMonitor-v2.0.0-arm64.zip](dist/iMonitor-v2.0.0-arm64.zip)（解压后移入 `Applications`）
+- **安装包下载**（前往 [GitHub Releases](https://github.com/yhking-W/iMonitor/releases/latest) 获取最新版本）：
+  - DMG 安装包：[iMonitor-v2.0.0-arm64.dmg](https://github.com/yhking-W/iMonitor/releases/download/v2.0.0/iMonitor-v2.0.0-arm64.dmg)（推荐，双击打开后拖入 `Applications`）
+  - ZIP 压缩包：[iMonitor-v2.0.0-arm64.zip](https://github.com/yhking-W/iMonitor/releases/download/v2.0.0/iMonitor-v2.0.0-arm64.zip)（解压后移入 `Applications`）
 
 ### 安装步骤
 
@@ -58,8 +58,5 @@ iMonitor/
 ├── scripts/
 │   ├── generate_icon.swift        # 自动生成 .icns 应用图标
 │   └── package_release.sh         # 一键生成 ZIP 与 DMG 发行包
-├── dist/
-│   ├── iMonitor-v2.0.0-arm64.dmg  # Apple Silicon DMG 安装包
-│   └── iMonitor-v2.0.0-arm64.zip  # Apple Silicon ZIP 压缩包
 └── build.sh                       # 一键编译与打包 .app 脚本
 ```
