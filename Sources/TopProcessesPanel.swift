@@ -8,6 +8,7 @@ import QuartzCore
 final class TopProcessesPanel: NSPanel {
     var onTrafficModeChanged: ((TrafficRankMode) -> Void)?
     var onRankLimitChanged: ((ProcessRankLimit) -> Void)?
+    var onOpenSettingsMenu: ((NSView) -> Void)?
 
     private struct ProcessRowRef {
         let container: NSView
@@ -21,6 +22,7 @@ final class TopProcessesPanel: NSPanel {
     private let trafficSummaryLabel = NSTextField(labelWithString: "0 B/s")
     private let trafficModeToggle = TrafficModeToggleView()
     private let rankLimitToggle = RankLimitToggleView()
+    private let settingsButton = SettingsButtonView()
 
     private var cpuRows: [ProcessRowRef] = []
     private var ramRows: [ProcessRowRef] = []
@@ -350,11 +352,15 @@ final class TopProcessesPanel: NSPanel {
             self?.setRankLimit(limit, notify: true)
         }
 
-        let footerRow = NSStackView(views: [footerHint, rankLimitToggle])
+        settingsButton.onClick = { [weak self] anchorView in
+            self?.onOpenSettingsMenu?(anchorView)
+        }
+
+        let footerRow = NSStackView(views: [footerHint, rankLimitToggle, settingsButton])
         footerRow.orientation = .horizontal
         footerRow.alignment = .centerY
         footerRow.distribution = .fill
-        footerRow.spacing = 8
+        footerRow.spacing = 6
         footerRow.translatesAutoresizingMaskIntoConstraints = false
         footerRow.heightAnchor.constraint(equalToConstant: 18).isActive = true
 
@@ -773,5 +779,99 @@ private final class RankLimitToggleView: NSView {
 
         top5Label.textColor = isTop5 ? accentColor : inactiveText
         top10Label.textColor = isTop5 ? inactiveText : accentColor
+    }
+}
+
+/// Compact gear button in the ranking footer for opening the settings menu with a single left click.
+@MainActor
+private final class SettingsButtonView: NSView {
+    var onClick: ((NSView) -> Void)?
+
+    private let iconView = NSImageView()
+    private var trackingArea: NSTrackingArea?
+    private var isHovering = false {
+        didSet { updateAppearance() }
+    }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        setupView()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        setupView()
+    }
+
+    override var intrinsicContentSize: NSSize {
+        NSSize(width: 22, height: 18)
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        addCursorRect(bounds, cursor: .pointingHand)
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingArea {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        super.mouseEntered(with: event)
+        isHovering = true
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        isHovering = false
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        onClick?(self)
+    }
+
+    private func setupView() {
+        wantsLayer = true
+        layer?.cornerRadius = 5
+        layer?.borderWidth = 0.5
+        toolTip = "设置菜单"
+        translatesAutoresizingMaskIntoConstraints = false
+        setContentHuggingPriority(.required, for: .horizontal)
+        setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        let config = NSImage.SymbolConfiguration(pointSize: 10.5, weight: .medium)
+        iconView.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: "设置菜单")?
+            .withSymbolConfiguration(config)
+        iconView.imageScaling = .scaleProportionallyDown
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(iconView)
+
+        NSLayoutConstraint.activate([
+            widthAnchor.constraint(equalToConstant: 22),
+            heightAnchor.constraint(equalToConstant: 18),
+            iconView.centerXAnchor.constraint(equalTo: centerXAnchor),
+            iconView.centerYAnchor.constraint(equalTo: centerYAnchor)
+        ])
+
+        updateAppearance()
+    }
+
+    private func updateAppearance() {
+        layer?.backgroundColor = NSColor(white: 1.0, alpha: isHovering ? 0.16 : 0.08).cgColor
+        layer?.borderColor = NSColor(white: 1.0, alpha: isHovering ? 0.24 : 0.14).cgColor
+        iconView.contentTintColor = NSColor(white: 1.0, alpha: isHovering ? 0.92 : 0.72)
     }
 }

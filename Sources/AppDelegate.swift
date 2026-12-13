@@ -1,37 +1,22 @@
 import AppKit
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let networkMonitor = NetworkMonitor(sampleInterval: 1.0)
     private let systemMonitor = SystemMonitor(sampleInterval: 1.0)
     private let updateManager = UpdateManager()
 
-    private var panel: FloatingTrafficPanel!
-    private var overlayView: TrafficOverlayView!
     private var topPanel: TopProcessesPanel!
     private var updatePanel: UpdatePanel!
     private var aboutPanel: AboutPanel!
 
     private var statusItem: NSStatusItem!
-    private var topProcessesMenuItem: NSMenuItem?
-    private var rankLimitMenuItems: [ProcessRankLimit: NSMenuItem] = [:]
-    private var toggleVisibilityMenuItem: NSMenuItem?
-    private var lockPositionMenuItem: NSMenuItem?
-    private var launchAtLoginMenuItem: NSMenuItem?
-    private var layoutMenuItems: [LayoutMode: NSMenuItem] = [:]
-    private var showNetworkMenuItem: NSMenuItem?
-    private var showCPUMenuItem: NSMenuItem?
-    private var showRAMMenuItem: NSMenuItem?
-    private var checkUpdateMenuItem: NSMenuItem?
-    private var viewUpdateDetailsMenuItem: NSMenuItem?
-    private var autoUpdateEnabledMenuItem: NSMenuItem?
-    private var updateFrequencyMenuItems: [UpdateFrequency: NSMenuItem] = [:]
+    private var statusMonitorView: StatusBarMonitorView!
 
-    private var layoutMode: LayoutMode = WindowPositionStore.loadLayoutMode()
-    private var isPositionLocked: Bool = WindowPositionStore.loadPositionLocked()
-    private var metricVisibility: MetricVisibility = WindowPositionStore.loadMetricVisibility()
-    private var trafficRankMode: TrafficRankMode = WindowPositionStore.loadTrafficRankMode()
-    private var processRankLimit: ProcessRankLimit = WindowPositionStore.loadProcessRankLimit()
+    private var layoutMode: StatusBarLayoutMode = PreferencesStore.loadLayoutMode()
+    private var metricVisibility: MetricVisibility = PreferencesStore.loadMetricVisibility()
+    private var trafficRankMode: TrafficRankMode = PreferencesStore.loadTrafficRankMode()
+    private var processRankLimit: ProcessRankLimit = PreferencesStore.loadProcessRankLimit()
 
     // On-demand ranking refresh timer & outside-click monitors (only active while ranking panel is open)
     private var topRefreshTimer: Timer?
@@ -42,28 +27,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var topPanelSessionID: UInt64 = 0
     private var globalClickMonitor: Any?
     private var localEventMonitor: Any?
+    private var isShowingEmbeddedMenu = false
+
+    private static let defaultStatusToolTip = "iMonitor · 左键查看进程排行 · 右键打开设置"
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // Ensure agent-style behavior so panels float over full-screen spaces without Dock icon.
+        // Ensure agent-style behavior so popovers float over full-screen spaces without Dock icon.
         NSApp.setActivationPolicy(.accessory)
         LaunchAtLogin.syncPathIfNeeded()
 
-        setupFloatingPanel()
         setupTopProcessesPanel()
         setupUpdatePanel()
         setupAboutPanel()
-        setupStatusBarMenu()
+        setupStatusBarItem()
 
         networkMonitor.onUpdate = { [weak self] speed in
             guard let self else { return }
-            self.overlayView.update(speed: speed)
+            self.statusMonitorView.update(speed: speed)
             if self.topPanel.isVisible {
                 self.topPanel.updateNetworkSpeed(speed)
             }
         }
         systemMonitor.onUpdate = { [weak self] stats in
             guard let self else { return }
-            self.overlayView.update(stats: stats)
+            self.statusMonitorView.update(stats: stats)
             if self.topPanel.isVisible {
                 self.topPanel.updateStats(stats)
             }
@@ -72,7 +59,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         updateManager.onStateChange = { [weak self] state in
             guard let self else { return }
             self.updatePanel.applyState(state)
-            self.refreshUpdateMenuUI(for: state)
+            self.refreshUpdateStatusIndicator(for: state)
         }
         updateManager.onReadyToInstallFromBackground = { [weak self] _ in
             guard let self else { return }
@@ -88,7 +75,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         networkMonitor.start()
         systemMonitor.start()
         updateManager.start()
-        panel.orderFrontRegardless()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -98,38 +84,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         systemMonitor.stop()
     }
 
-    private func setupFloatingPanel() {
-        overlayView = TrafficOverlayView(frame: .zero)
-        overlayView.setLayoutMode(layoutMode)
-        overlayView.setMetricVisibility(metricVisibility)
-        overlayView.contextMenuProvider = { [weak self] in
-            self?.buildMenu(includeVisibilityToggle: false) ?? NSMenu()
-        }
-        overlayView.onClick = { [weak self] in
-            self?.toggleTopProcessesPanel()
-        }
-        overlayView.onDragFinished = { [weak self] origin in
-            WindowPositionStore.saveOrigin(origin)
-            if let self, self.topPanel.isVisible {
-                self.topPanel.position(relativeTo: self.panel.frame)
-            }
-        }
-
-        let fittingSize = overlayView.fittingSize
-        let initialOrigin: NSPoint
-        if let saved = WindowPositionStore.savedOrigin() {
-            initialOrigin = WindowPositionStore.clampedOrigin(saved, for: fittingSize)
-        } else {
-            initialOrigin = WindowPositionStore.defaultOrigin(for: fittingSize)
-        }
-
-        let rect = NSRect(origin: initialOrigin, size: fittingSize)
-        panel = FloatingTrafficPanel(contentRect: rect)
-        panel.delegate = self
-        panel.contentView = overlayView
-        overlayView.frame = NSRect(origin: .zero, size: fittingSize)
-        applyPositionLockState()
-    }
+    // MARK: - Setup
 
     private func setupTopProcessesPanel() {
         topPanel = TopProcessesPanel()
@@ -138,10 +93,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         topPanel.onTrafficModeChanged = { [weak self] mode in
             guard let self else { return }
             self.trafficRankMode = mode
-            WindowPositionStore.saveTrafficRankMode(mode)
+            PreferencesStore.saveTrafficRankMode(mode)
         }
         topPanel.onRankLimitChanged = { [weak self] limit in
             self?.applyProcessRankLimit(limit, updatePanel: false)
+        }
+        topPanel.onOpenSettingsMenu = { [weak self] anchorView in
+            self?.presentEmbeddedSettingsMenu(relativeTo: anchorView)
         }
     }
 
@@ -171,20 +129,91 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    private func setupStatusBarMenu() {
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+    private func setupStatusBarItem() {
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+
+        statusMonitorView = StatusBarMonitorView(frame: .zero)
+        statusMonitorView.setLayoutMode(layoutMode)
+        statusMonitorView.setMetricVisibility(metricVisibility)
+        statusMonitorView.setUpdateBadgeVisible(updateManager.state.readyRelease != nil)
+        statusMonitorView.translatesAutoresizingMaskIntoConstraints = false
+
         if let button = statusItem.button {
-            button.image = NSImage(
-                systemSymbolName: "arrow.up.arrow.down",
-                accessibilityDescription: "iMonitor"
-            )
-            button.toolTip = "iMonitor 实时流量与性能监测"
+            button.image = nil
+            button.title = ""
+            button.addSubview(statusMonitorView)
+            NSLayoutConstraint.activate([
+                statusMonitorView.leadingAnchor.constraint(equalTo: button.leadingAnchor),
+                statusMonitorView.trailingAnchor.constraint(equalTo: button.trailingAnchor),
+                statusMonitorView.topAnchor.constraint(equalTo: button.topAnchor),
+                statusMonitorView.bottomAnchor.constraint(equalTo: button.bottomAnchor)
+            ])
+            button.target = self
+            button.action = #selector(statusItemClicked(_:))
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+            button.toolTip = Self.defaultStatusToolTip
         }
 
-        statusItem.menu = buildMenu(includeVisibilityToggle: true)
+        statusItem.menu = nil
+        updateStatusItemLength()
+        refreshUpdateStatusIndicator(for: updateManager.state)
     }
 
-    private func buildMenu(includeVisibilityToggle: Bool) -> NSMenu {
+    private func updateStatusItemLength() {
+        guard let statusItem, let statusMonitorView else { return }
+        statusItem.length = statusMonitorView.preferredWidth
+    }
+
+    private func statusItemAnchorFrame() -> NSRect {
+        if let button = statusItem?.button, let buttonWindow = button.window {
+            let windowRect = button.convert(button.bounds, to: nil)
+            return buttonWindow.convertToScreen(windowRect)
+        }
+        let screenFrame = NSScreen.main?.frame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        return NSRect(x: screenFrame.maxX - 140, y: screenFrame.maxY - 22, width: 120, height: 22)
+    }
+
+    // MARK: - Status Item Click & Menu Presentation
+
+    @objc private func statusItemClicked(_ sender: NSStatusBarButton) {
+        let event = NSApp.currentEvent
+        let isRightClick = (
+            event?.type == .rightMouseUp
+                || event?.type == .rightMouseDown
+                || (event?.modifierFlags.contains(.control) == true)
+        )
+
+        if isRightClick {
+            if topPanel.isVisible {
+                hideTopProcessesPanel()
+            }
+            presentStatusBarMenu()
+        } else {
+            toggleTopProcessesPanel()
+        }
+    }
+
+    private func presentStatusBarMenu() {
+        let menu = buildMenu()
+        menu.delegate = self
+        statusItem.menu = menu
+        statusItem.button?.performClick(nil)
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        if statusItem?.menu === menu {
+            statusItem.menu = nil
+        }
+    }
+
+    private func presentEmbeddedSettingsMenu(relativeTo anchorView: NSView) {
+        let menu = buildMenu()
+        isShowingEmbeddedMenu = true
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: anchorView.bounds.height + 4), in: anchorView)
+        isShowingEmbeddedMenu = false
+    }
+
+    private func buildMenu() -> NSMenu {
         let menu = NSMenu()
 
         let topItem = NSMenuItem(
@@ -193,9 +222,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             keyEquivalent: ""
         )
         topItem.target = self
-        if includeVisibilityToggle {
-            topProcessesMenuItem = topItem
-        }
         menu.addItem(topItem)
 
         // Ranking Limit Submenu (前 5 名 / 前 10 名)
@@ -210,38 +236,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             item.target = self
             item.representedObject = limit.rawValue
             item.state = (limit == processRankLimit) ? .on : .off
-            if includeVisibilityToggle {
-                rankLimitMenuItems[limit] = item
-            }
             rankLimitSubmenu.addItem(item)
         }
         rankLimitParent.submenu = rankLimitSubmenu
         menu.addItem(rankLimitParent)
 
         menu.addItem(.separator())
-
-        if includeVisibilityToggle {
-            let toggleItem = NSMenuItem(
-                title: panel.isVisible ? "隐藏悬浮窗" : "显示悬浮窗",
-                action: #selector(togglePanelVisibility),
-                keyEquivalent: ""
-            )
-            toggleItem.target = self
-            toggleVisibilityMenuItem = toggleItem
-            menu.addItem(toggleItem)
-        }
-
-        let lockItem = NSMenuItem(
-            title: "固定位置",
-            action: #selector(togglePositionLockAction),
-            keyEquivalent: ""
-        )
-        lockItem.target = self
-        lockItem.state = isPositionLocked ? .on : .off
-        if includeVisibilityToggle {
-            lockPositionMenuItem = lockItem
-        }
-        menu.addItem(lockItem)
 
         let launchItem = NSMenuItem(
             title: "开机自启动",
@@ -250,15 +250,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         )
         launchItem.target = self
         launchItem.state = LaunchAtLogin.isEnabled ? .on : .off
-        if includeVisibilityToggle {
-            launchAtLoginMenuItem = launchItem
-        }
         menu.addItem(launchItem)
 
-        // Layout Mode Submenu (单列竖排 / 双列竖排 / 单行横排)
+        // Layout Mode Submenu (紧凑双行 / 单行横排)
         let layoutParent = NSMenuItem(title: "排列方式", action: nil, keyEquivalent: "")
         let layoutSubmenu = NSMenu()
-        for mode in LayoutMode.allCases {
+        for mode in StatusBarLayoutMode.allCases {
             let item = NSMenuItem(
                 title: mode.displayTitle,
                 action: #selector(selectLayoutModeAction(_:)),
@@ -267,9 +264,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             item.target = self
             item.representedObject = mode.rawValue
             item.state = (mode == layoutMode) ? .on : .off
-            if includeVisibilityToggle {
-                layoutMenuItems[mode] = item
-            }
             layoutSubmenu.addItem(item)
         }
         layoutParent.submenu = layoutSubmenu
@@ -280,30 +274,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let netItem = NSMenuItem(title: "显示网速", action: #selector(toggleShowNetworkAction), keyEquivalent: "")
         netItem.target = self
         netItem.state = metricVisibility.showNetwork ? .on : .off
-        if includeVisibilityToggle { showNetworkMenuItem = netItem }
         menu.addItem(netItem)
 
         let cpuItem = NSMenuItem(title: "显示 CPU", action: #selector(toggleShowCPUAction), keyEquivalent: "")
         cpuItem.target = self
         cpuItem.state = metricVisibility.showCPU ? .on : .off
-        if includeVisibilityToggle { showCPUMenuItem = cpuItem }
         menu.addItem(cpuItem)
 
         let ramItem = NSMenuItem(title: "显示内存 (RAM)", action: #selector(toggleShowRAMAction), keyEquivalent: "")
         ramItem.target = self
         ramItem.state = metricVisibility.showRAM ? .on : .off
-        if includeVisibilityToggle { showRAMMenuItem = ramItem }
         menu.addItem(ramItem)
-
-        menu.addItem(.separator())
-
-        let resetItem = NSMenuItem(
-            title: "重置悬浮窗位置",
-            action: #selector(resetPositionAction),
-            keyEquivalent: ""
-        )
-        resetItem.target = self
-        menu.addItem(resetItem)
 
         menu.addItem(.separator())
 
@@ -311,27 +292,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let (updateTitle, updateAction) = primaryUpdateMenuTitleAndAction(for: updateManager.state)
         let updateItem = NSMenuItem(title: updateTitle, action: updateAction, keyEquivalent: "")
         updateItem.target = self
-        if includeVisibilityToggle {
-            checkUpdateMenuItem = updateItem
-        }
         menu.addItem(updateItem)
 
-        let detailsItem = NSMenuItem(
-            title: "查看更新详情…",
-            action: #selector(showUpdatePanelAction),
-            keyEquivalent: ""
-        )
-        detailsItem.target = self
         if let ready = updateManager.state.readyRelease {
-            detailsItem.title = "查看 v\(ready.displayVersion) 更新详情…"
-            detailsItem.isHidden = false
-        } else {
-            detailsItem.isHidden = true
+            let detailsItem = NSMenuItem(
+                title: "查看 v\(ready.displayVersion) 更新详情…",
+                action: #selector(showUpdatePanelAction),
+                keyEquivalent: ""
+            )
+            detailsItem.target = self
+            menu.addItem(detailsItem)
         }
-        if includeVisibilityToggle {
-            viewUpdateDetailsMenuItem = detailsItem
-        }
-        menu.addItem(detailsItem)
 
         let autoUpdateParent = NSMenuItem(title: "自动检测更新", action: nil, keyEquivalent: "")
         let autoUpdateSubmenu = NSMenu()
@@ -344,9 +315,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         )
         autoToggleItem.target = self
         autoToggleItem.state = updateSettings.isAutoCheckEnabled ? .on : .off
-        if includeVisibilityToggle {
-            autoUpdateEnabledMenuItem = autoToggleItem
-        }
         autoUpdateSubmenu.addItem(autoToggleItem)
         autoUpdateSubmenu.addItem(.separator())
 
@@ -359,9 +327,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             item.target = self
             item.representedObject = freq.rawValue
             item.state = (updateSettings.isAutoCheckEnabled && updateSettings.frequency == freq) ? .on : .off
-            if includeVisibilityToggle {
-                updateFrequencyMenuItems[freq] = item
-            }
             autoUpdateSubmenu.addItem(item)
         }
         autoUpdateParent.submenu = autoUpdateSubmenu
@@ -390,7 +355,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         return menu
     }
 
-    // MARK: - Top 5 Floating Panel Lifecycle
+    // MARK: - Top Processes Popover Lifecycle
 
     private func toggleTopProcessesPanel() {
         if topPanel.isVisible {
@@ -410,9 +375,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         topPanel.updateStats(systemMonitor.stats)
         topPanel.updateNetworkSpeed(networkMonitor.speed)
         topPanel.showLoadingState()
-        topPanel.position(relativeTo: panel.frame)
+        topPanel.position(relativeTo: statusItemAnchorFrame())
         topPanel.orderFrontRegardless()
-        topProcessesMenuItem?.title = "收起 CPU / 内存 / 流量排行"
+
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.topPanel.isVisible else { return }
+            self.statusItem?.button?.highlight(true)
+        }
 
         refreshTopProcessesOnce()
 
@@ -439,10 +408,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         isFetchingTopProcesses = false
         pendingRankRefresh = false
         removeDismissMonitors()
+        statusItem?.button?.highlight(false)
         if topPanel?.isVisible == true {
             topPanel.orderOut(nil)
         }
-        topProcessesMenuItem?.title = "查看 CPU / 内存 / 流量排行"
     }
 
     private func refreshTopProcessesOnce() {
@@ -494,15 +463,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func applyProcessRankLimit(_ limit: ProcessRankLimit, updatePanel: Bool) {
         let changed = (processRankLimit != limit)
         processRankLimit = limit
-        WindowPositionStore.saveProcessRankLimit(limit)
-        for (itemLimit, item) in rankLimitMenuItems {
-            item.state = (itemLimit == limit) ? .on : .off
-        }
+        PreferencesStore.saveProcessRankLimit(limit)
         if updatePanel {
             topPanel.setRankLimit(limit, notify: false)
         }
         if topPanel.isVisible {
-            topPanel.position(relativeTo: panel.frame)
+            topPanel.position(relativeTo: statusItemAnchorFrame())
             if changed {
                 refreshTopProcessesOnce()
             }
@@ -546,83 +512,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func handleOutsideClickIfNeeded() {
-        guard topPanel.isVisible else { return }
+        guard topPanel.isVisible, !isShowingEmbeddedMenu else { return }
         let clickPoint = NSEvent.mouseLocation
-        // Keep open if clicking inside the Top 5 panel itself or the anchor overlay (which handles its own toggle).
-        if topPanel.frame.contains(clickPoint) || panel.frame.contains(clickPoint) {
+        // Keep open when clicking inside the ranking panel or on the status bar item itself.
+        if topPanel.frame.contains(clickPoint) || statusItemAnchorFrame().contains(clickPoint) {
             return
         }
         hideTopProcessesPanel()
     }
 
-    // MARK: - Overlay Appearance & Settings
+    // MARK: - Status Bar Appearance & Settings
 
-    private func resizePanelKeepingTopRightAnchor() {
-        let oldFrame = panel.frame
-        overlayView.setLayoutMode(layoutMode)
-        overlayView.setMetricVisibility(metricVisibility)
-        let newSize = overlayView.fittingSize
-
-        let newOrigin = NSPoint(
-            x: oldFrame.maxX - newSize.width,
-            y: oldFrame.maxY - newSize.height
-        )
-        let clamped = WindowPositionStore.clampedOrigin(newOrigin, for: newSize)
-        panel.setFrame(NSRect(origin: clamped, size: newSize), display: true)
-        WindowPositionStore.saveOrigin(clamped)
-
-        if topPanel.isVisible {
-            topPanel.position(relativeTo: panel.frame)
-        }
-    }
-
-    private func applyPositionLockState() {
-        overlayView.isPositionLocked = isPositionLocked
-        panel.isMovable = !isPositionLocked
-        lockPositionMenuItem?.state = isPositionLocked ? .on : .off
-    }
-
-    private func togglePositionLock() {
-        isPositionLocked.toggle()
-        WindowPositionStore.savePositionLocked(isPositionLocked)
-        applyPositionLockState()
-    }
-
-    private func selectLayoutMode(_ mode: LayoutMode) {
+    private func selectLayoutMode(_ mode: StatusBarLayoutMode) {
         guard layoutMode != mode else { return }
         layoutMode = mode
-        WindowPositionStore.saveLayoutMode(layoutMode)
-        for (itemMode, item) in layoutMenuItems {
-            item.state = (itemMode == layoutMode) ? .on : .off
+        PreferencesStore.saveLayoutMode(layoutMode)
+        statusMonitorView.setLayoutMode(layoutMode)
+        updateStatusItemLength()
+        if topPanel.isVisible {
+            topPanel.position(relativeTo: statusItemAnchorFrame())
         }
-        resizePanelKeepingTopRightAnchor()
     }
 
     private func updateMetricVisibility(_ mutate: (inout MetricVisibility) -> Void) {
         var next = metricVisibility
         mutate(&next)
-        // Always keep at least one metric visible so the overlay cannot disappear completely.
+        // Always keep at least one metric visible so the status item cannot disappear completely.
         guard next.visibleCount > 0 else { return }
         metricVisibility = next
-        WindowPositionStore.saveMetricVisibility(metricVisibility)
-        showNetworkMenuItem?.state = metricVisibility.showNetwork ? .on : .off
-        showCPUMenuItem?.state = metricVisibility.showCPU ? .on : .off
-        showRAMMenuItem?.state = metricVisibility.showRAM ? .on : .off
-        resizePanelKeepingTopRightAnchor()
-    }
-
-    private func resetPosition() {
-        WindowPositionStore.clearOrigin()
-        let size = panel.frame.size
-        let origin = WindowPositionStore.defaultOrigin(for: size)
-        panel.setFrameOrigin(origin)
-        WindowPositionStore.saveOrigin(origin)
-        if !panel.isVisible {
-            panel.orderFrontRegardless()
-            toggleVisibilityMenuItem?.title = "隐藏悬浮窗"
-        }
+        PreferencesStore.saveMetricVisibility(metricVisibility)
+        statusMonitorView.setMetricVisibility(metricVisibility)
+        updateStatusItemLength()
         if topPanel.isVisible {
-            topPanel.position(relativeTo: panel.frame)
+            topPanel.position(relativeTo: statusItemAnchorFrame())
         }
     }
 
@@ -641,33 +563,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc private func showAboutPanelAction() {
-        aboutPanel.present()
-    }
-
-    @objc private func togglePanelVisibility() {
-        if panel.isVisible {
+        if topPanel.isVisible {
             hideTopProcessesPanel()
-            panel.orderOut(nil)
-            toggleVisibilityMenuItem?.title = "显示悬浮窗"
-        } else {
-            panel.orderFrontRegardless()
-            toggleVisibilityMenuItem?.title = "隐藏悬浮窗"
         }
-    }
-
-    @objc private func togglePositionLockAction() {
-        togglePositionLock()
+        aboutPanel.present()
     }
 
     @objc private func toggleLaunchAtLoginAction() {
         let targetState = !LaunchAtLogin.isEnabled
         _ = LaunchAtLogin.setEnabled(targetState)
-        launchAtLoginMenuItem?.state = LaunchAtLogin.isEnabled ? .on : .off
     }
 
     @objc private func selectLayoutModeAction(_ sender: NSMenuItem) {
         guard let raw = sender.representedObject as? String,
-              let mode = LayoutMode(rawValue: raw) else {
+              let mode = StatusBarLayoutMode(rawValue: raw) else {
             return
         }
         selectLayoutMode(mode)
@@ -685,11 +594,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         updateMetricVisibility { $0.showRAM.toggle() }
     }
 
-    @objc private func resetPositionAction() {
-        resetPosition()
-    }
-
     @objc private func checkForUpdatesAction() {
+        if topPanel.isVisible {
+            hideTopProcessesPanel()
+        }
         updatePanel.applyState(updateManager.state)
         updatePanel.present()
         updateManager.checkForUpdates(manual: true)
@@ -700,6 +608,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc private func showUpdatePanelAction() {
+        if topPanel.isVisible {
+            hideTopProcessesPanel()
+        }
         updatePanel.applyState(updateManager.state)
         updatePanel.present()
     }
@@ -707,7 +618,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc private func toggleAutoUpdateAction() {
         let next = !updateManager.settings.isAutoCheckEnabled
         updateManager.setAutoCheckEnabled(next)
-        syncAutoUpdateMenuStates()
     }
 
     @objc private func selectUpdateFrequencyAction(_ sender: NSMenuItem) {
@@ -719,7 +629,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             updateManager.setAutoCheckEnabled(true)
         }
         updateManager.setFrequency(freq)
-        syncAutoUpdateMenuStates()
     }
 
     private func primaryUpdateMenuTitleAndAction(for state: UpdateState) -> (String, Selector) {
@@ -740,48 +649,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    private func refreshUpdateMenuUI(for state: UpdateState) {
-        let (title, action) = primaryUpdateMenuTitleAndAction(for: state)
-        checkUpdateMenuItem?.title = title
-        checkUpdateMenuItem?.action = action
+    private func refreshUpdateStatusIndicator(for state: UpdateState) {
+        let ready = state.readyRelease
+        statusMonitorView?.setUpdateBadgeVisible(ready != nil)
+        updateStatusItemLength()
 
-        if let ready = state.readyRelease {
-            viewUpdateDetailsMenuItem?.title = "查看 v\(ready.displayVersion) 更新详情…"
-            viewUpdateDetailsMenuItem?.isHidden = false
-            if let button = statusItem?.button {
-                button.image = NSImage(
-                    systemSymbolName: "arrow.down.circle.fill",
-                    accessibilityDescription: "iMonitor 有新版本可更新"
-                )
-                button.toolTip = "iMonitor · 新版本 v\(ready.displayVersion) 已就绪，点击重启更新"
-            }
+        if let ready {
+            statusItem?.button?.toolTip = "iMonitor · 新版本 v\(ready.displayVersion) 已就绪，右键菜单可重启更新"
         } else {
-            viewUpdateDetailsMenuItem?.isHidden = true
-            if let button = statusItem?.button {
-                button.image = NSImage(
-                    systemSymbolName: "arrow.up.arrow.down",
-                    accessibilityDescription: "iMonitor"
-                )
-                button.toolTip = "iMonitor 实时流量与性能监测"
-            }
-        }
-    }
-
-    private func syncAutoUpdateMenuStates() {
-        let settings = updateManager.settings
-        autoUpdateEnabledMenuItem?.state = settings.isAutoCheckEnabled ? .on : .off
-        for (freq, item) in updateFrequencyMenuItems {
-            item.state = (settings.isAutoCheckEnabled && settings.frequency == freq) ? .on : .off
+            statusItem?.button?.toolTip = Self.defaultStatusToolTip
         }
     }
 
     @objc private func quitApp() {
         NSApp.terminate(nil)
-    }
-
-    // MARK: - NSWindowDelegate
-
-    func windowDidMove(_ notification: Notification) {
-        WindowPositionStore.saveOrigin(panel.frame.origin)
     }
 }
